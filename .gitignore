@@ -1,0 +1,17 @@
+# Data files
+data/raw/
+data/output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.idea/
+
+# OS
+.DS_Store
+
+# Claude Code
+.claude/
