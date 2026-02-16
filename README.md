@@ -30,17 +30,24 @@ Monthly ZIP archives containing PDFs/CSVs with constituent details.
 - **Coverage:** April 2013 to March 2022 (108 months)
 - **Extracts:** Both Symbol and Security Name columns — symbols used directly, names feed the registry
 
-### Source 3 — Reference CSVs
+### Source 3 — Reference Data
 
 | File | Source | Purpose |
 |---|---|---|
 | `EQUITY_L.csv` | NSE Archives | All listed equities: SYMBOL, NAME, ISIN |
 | `delisted.csv` | NSE Archives | Delisted equities: SYMBOL, NAME |
+| `delisted.xlsx` | NSE Archives | Delisted equities (supplementary, more entries) |
 | `ind_nifty500list.csv` | NiftyIndices | Current N500 constituents: Symbol, ISIN, Company Name |
 
-These provide the name-to-symbol mapping that resolves event-log company names to tradable NSE symbols.
+### Source 4 — NSDL ISIN Master
 
-### Source 4 — Manual Overrides (`data/raw/name_to_symbol.csv`)
+Auto-updated daily from NSDL via [`captn3m0/india-isin-data`](https://github.com/captn3m0/india-isin-data).
+
+- **Columns:** ISIN, Description, Issuer, Type, Status
+- **Covers:** All Indian ISINs including deleted/suspended securities
+- **Used for:** ISIN bridge resolution — matching unresolved company names to NSDL Issuer field, then cross-referencing the ISIN against EQUITY_L to find the current NSE symbol. Resolves corporate renames where the ISIN survived (e.g. "Bajaj Auto Finance" → ISIN → "Bajaj Finance" → BAJFINANCE).
+
+### Source 5 — Manual Overrides (`data/raw/name_to_symbol.csv`)
 
 Optional CSV with `name,symbol` columns for pre-2013 companies that can't be automatically resolved (renamed, merged, or delisted before reference data coverage).
 
@@ -48,11 +55,13 @@ Optional CSV with `name,symbol` columns for pre-2013 companies that can't be aut
 
 Company names from the event log are resolved to NSE symbols via a layered registry (later sources overwrite earlier for the same normalized name):
 
-1. Manual overrides (`name_to_symbol.csv`)
-2. Delisted companies (`delisted.csv`)
-3. Listed companies (`EQUITY_L.csv`)
-4. Snapshot name-to-symbol maps (108 monthly files)
-5. Current N500 list (`ind_nifty500list.csv`)
+1. Delisted companies (`delisted.csv` + `delisted.xlsx`)
+2. Listed companies (`EQUITY_L.csv`)
+3. Snapshot name-to-symbol maps (108 monthly files)
+4. Current N500 list (`ind_nifty500list.csv`)
+5. Manual overrides (`name_to_symbol.csv`) — highest priority
+
+After building the registry, an **ISIN bridge** pass resolves remaining unmatched names by matching against the NSDL ISIN master's Issuer field, then looking up the ISIN in EQUITY_L to find the current symbol.
 
 Name normalization: collapse whitespace/newlines, lowercase, strip periods, "limited" -> "ltd", "company" -> "co". No fuzzy matching — aggressive normalization handles known patterns without false-positive risk.
 
@@ -90,9 +99,11 @@ Symbol-to-metadata mapping for downstream joining:
 
 | Column | Description |
 |---|---|
-| symbol | NSE ticker symbol |
+| isin | ISIN code (where available from EQUITY_L, N500 list, or NSDL bridge) |
+| nse_symbol | NSE ticker symbol |
+| yahoo_ticker | Yahoo Finance ticker (`SYMBOL.NS`) for price data fetching |
 | company_name | Company name (best known) |
-| isin | ISIN code (where available) |
+| status | `active` (in EQUITY_L), `delisted` (in delisted sources), or `historical` |
 
 ## Data Quality
 
@@ -107,7 +118,7 @@ Symbol-to-metadata mapping for downstream joining:
 
 ### Known limitations
 
-- **~272 unresolvable names** from pre-2013 companies that left the index and were renamed/merged/delisted before any reference data. These appear as `_NAME:` columns. Populate `data/raw/name_to_symbol.csv` to resolve them.
+- **~200+ unresolvable names** from pre-2013 companies that left the index and were renamed/merged/delisted before any reference data. These appear as `_NAME:` columns. Populate `data/raw/name_to_symbol.csv` to resolve them.
 - **Name collisions between sources** may cause count > 500 in the pre-2013 event-log-only era.
 - **PDF parsing is heuristic** — `pdfplumber.extract_tables()` may miss rows at page boundaries.
 - **Mar 2022 – present gap** — no monthly snapshots or events available. Membership carries forward from last known state.

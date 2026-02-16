@@ -7,16 +7,18 @@ Data sources:
     1. IndexInclExcl.xls (NSE Archives) — add/remove events, Aug 1998 – Sep 2020
     2. Monthly weightage ZIPs (niftyindices.com) — snapshots, Apr 2013 – Mar 2022
     3. EQUITY_L.csv (NSE Archives) — all listed equities (SYMBOL, NAME, ISIN)
-    4. delisted.csv (NSE Archives) — delisted equities (SYMBOL, NAME)
+    4. delisted.csv + delisted.xlsx (NSE Archives) — delisted equities
     5. ind_nifty500list.csv (niftyindices.com) — current N500 constituents
+    6. NSDL ISIN master (captn3m0/india-isin-data) — all Indian ISINs
 
 Resolution strategy:
-    Build a symbol registry from all reference sources, then resolve event-log
-    company names to NSE symbols. Daily membership tracks symbols, not names.
+    Build a symbol registry from all reference sources, then use NSDL ISIN
+    master as a bridge to resolve corporate renames (old name → ISIN → new
+    symbol in EQUITY_L). Daily membership tracks symbols, not names.
 
 Output:
     nse500_daily_constituents.csv — dates as rows, NSE symbols as columns, 1/0
-    nse500_symbol_map.csv — symbol, company_name, isin for downstream joining
+    nse500_symbol_map.csv — isin, nse_symbol, yahoo_ticker, company_name, status
 
 Usage:
     pip install -r requirements.txt
@@ -58,6 +60,14 @@ DELISTED_FILE = os.path.join(DATA_DIR, "delisted.csv")
 
 CURRENT_N500_URL = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
 CURRENT_N500_FILE = os.path.join(DATA_DIR, "ind_nifty500list.csv")
+
+DELISTED_XLSX_URL = "https://archives.nseindia.com/content/equities/delisted.xlsx"
+DELISTED_XLSX_FILE = os.path.join(DATA_DIR, "delisted.xlsx")
+
+ISIN_MASTER_URL = (
+    "https://raw.githubusercontent.com/captn3m0/india-isin-data/main/ISIN.csv"
+)
+ISIN_MASTER_FILE = os.path.join(DATA_DIR, "isin_master.csv")
 
 WEIGHTAGE_URL_TEMPLATE = (
     "https://www.niftyindices.com/Indices_-_Market_Capitalisation_and_Weightage/"
@@ -105,7 +115,7 @@ def _download_file(url, filepath, description):
         print(f"  [cached] {filepath}")
         return
     print(f"  Downloading {description} ...")
-    resp = requests.get(url, headers=HTTP_HEADERS, timeout=30)
+    resp = requests.get(url, headers=HTTP_HEADERS, timeout=60)
     resp.raise_for_status()
     with open(filepath, "wb") as f:
         f.write(resp.content)
@@ -157,9 +167,10 @@ def download_current_snapshot():
     """Download current Nifty 500 constituent list.
 
     Returns:
-        (symbols, name_to_symbol) where:
+        (symbols, name_to_symbol, symbol_to_isin) where:
         - symbols: set of current N500 NSE symbols
         - name_to_symbol: {normalized_name: symbol} for registry
+        - symbol_to_isin: {symbol: isin} from ISIN Code column
     """
     _download_file(CURRENT_N500_URL, CURRENT_N500_FILE, "ind_nifty500list.csv")
     df = pd.read_csv(CURRENT_N500_FILE)
@@ -167,19 +178,57 @@ def download_current_snapshot():
 
     sym_col = _find_column(df.columns, "symbol")
     name_col = _find_column(df.columns, "company", "name")
+    isin_col = _find_column(df.columns, "isin")
 
     symbols = set()
     name_to_symbol = {}
+    symbol_to_isin = {}
     for _, row in df.iterrows():
         sym = str(row[sym_col]).strip() if pd.notna(row.get(sym_col)) else ""
         name = str(row[name_col]).strip() if name_col and pd.notna(row.get(name_col)) else ""
+        isin = str(row[isin_col]).strip() if isin_col and pd.notna(row.get(isin_col)) else ""
         if sym and sym != "nan":
             symbols.add(sym)
             if name and name != "nan":
                 name_to_symbol[normalize_name(name)] = sym
+            if isin and isin != "nan":
+                symbol_to_isin[sym] = isin
 
-    print(f"  Current N500: {len(symbols)} symbols")
-    return symbols, name_to_symbol
+    print(f"  Current N500: {len(symbols)} symbols, {len(symbol_to_isin)} ISINs")
+    return symbols, name_to_symbol, symbol_to_isin
+
+
+def download_delisted_xlsx():
+    """Download delisted.xlsx from NSE archives (more entries than delisted.csv).
+
+    Returns DataFrame or None if download/parse fails.
+    """
+    try:
+        _download_file(DELISTED_XLSX_URL, DELISTED_XLSX_FILE, "delisted.xlsx")
+        df = pd.read_excel(DELISTED_XLSX_FILE, engine="openpyxl")
+        df.columns = df.columns.str.strip()
+        print(f"  Delisted XLSX: {len(df)} rows")
+        return df
+    except Exception as e:
+        print(f"  [warn] delisted.xlsx unavailable: {e}")
+        return None
+
+
+def download_isin_master():
+    """Download NSDL ISIN master from captn3m0/india-isin-data.
+
+    Filters to equity shares only (Type == "EQUITY SHARES").
+
+    Returns:
+        DataFrame with columns: ISIN, Description, Issuer, Type, Status
+    """
+    _download_file(ISIN_MASTER_URL, ISIN_MASTER_FILE, "NSDL ISIN master (~10MB)")
+    df = pd.read_csv(ISIN_MASTER_FILE)
+    df.columns = df.columns.str.strip()
+    total = len(df)
+    df = df[df["Type"].str.strip() == "EQUITY SHARES"].copy()
+    print(f"  ISIN master: {len(df)} equity rows (from {total} total)")
+    return df
 
 
 # ── Event parsing ────────────────────────────────────────────────────────────
@@ -407,36 +456,42 @@ def download_snapshots():
 # ── Symbol resolution ────────────────────────────────────────────────────────
 
 
-def build_symbol_registry(equity_l_df, delisted_df, snapshot_maps, current_map):
+def build_symbol_registry(
+    equity_l_df, delisted_df, snapshot_maps, current_map, delisted_xlsx_df=None
+):
     """Build normalized_name -> symbol registry from all sources.
 
     Layer order (later overwrites earlier for same normalized name):
-        1. delisted.csv (lowest — many are stale/renamed)
+        1. delisted.csv + delisted.xlsx (lowest — many are stale/renamed)
         2. EQUITY_L.csv (current listings)
         3. All snapshot name->symbol maps (direct observation)
         4. Current N500 list (most current automated source)
         5. Manual overrides (highest — user corrections always win)
 
     Returns:
-        (registry, isin_map, symbol_to_name)
+        (registry, isin_map, symbol_to_name, delisted_symbols)
     """
     registry = {}
     isin_map = {}  # symbol -> isin
     symbol_to_name = {}  # symbol -> display company name
+    delisted_symbols = set()  # track all delisted symbols
 
     # 1. Delisted companies (lowest priority)
-    sym_col = _find_column(delisted_df.columns, "symbol")
-    name_col = _find_column(delisted_df.columns, "company") or _find_column(
-        delisted_df.columns, "name"
-    )
-
-    if sym_col and name_col:
-        for _, row in delisted_df.iterrows():
-            sym = str(row[sym_col]).strip() if pd.notna(row[sym_col]) else ""
-            name = str(row[name_col]).strip() if pd.notna(row[name_col]) else ""
-            if sym and name and sym != "nan" and name != "nan":
-                registry[normalize_name(name)] = sym
-                symbol_to_name[sym] = name
+    for df_label, df in [("CSV", delisted_df), ("XLSX", delisted_xlsx_df)]:
+        if df is None:
+            continue
+        sym_col = _find_column(df.columns, "symbol")
+        name_col = _find_column(df.columns, "company") or _find_column(
+            df.columns, "name"
+        )
+        if sym_col and name_col:
+            for _, row in df.iterrows():
+                sym = str(row[sym_col]).strip() if pd.notna(row[sym_col]) else ""
+                name = str(row[name_col]).strip() if pd.notna(row[name_col]) else ""
+                if sym and name and sym != "nan" and name != "nan":
+                    registry[normalize_name(name)] = sym
+                    symbol_to_name[sym] = name
+                    delisted_symbols.add(sym)
     print(f"  Delisted: {len(registry)} entries")
 
     # 2. EQUITY_L (currently listed)
@@ -488,7 +543,72 @@ def build_symbol_registry(equity_l_df, delisted_df, snapshot_maps, current_map):
         except pd.errors.EmptyDataError:
             pass
 
-    return registry, isin_map, symbol_to_name
+    return registry, isin_map, symbol_to_name, delisted_symbols
+
+
+def isin_bridge_resolve(
+    unresolved_names, registry, isin_master_df, equity_l_df, isin_map, symbol_to_name
+):
+    """Resolve unresolved names via NSDL ISIN master → EQUITY_L cross-reference.
+
+    Resolution chain:
+        unresolved name → normalize → match NSDL Issuer → ISIN
+                                                           ↓
+        EQUITY_L has same ISIN under (possibly different) name → symbol
+
+    This catches corporate renames where the ISIN survived.
+
+    Args:
+        unresolved_names: set of normalized names not yet in registry.
+        registry: {normalized_name: symbol} — mutated in-place.
+        isin_master_df: NSDL ISIN data (equity rows only).
+        equity_l_df: EQUITY_L DataFrame with SYMBOL, ISIN columns.
+        isin_map: {symbol: isin} — mutated in-place.
+        symbol_to_name: {symbol: display_name} — mutated in-place.
+
+    Returns:
+        Number of newly resolved names.
+    """
+    # Build {normalized_issuer: isin} from NSDL master
+    issuer_to_isin = {}
+    for _, row in isin_master_df.iterrows():
+        issuer = str(row["Issuer"]).strip() if pd.notna(row["Issuer"]) else ""
+        isin = str(row["ISIN"]).strip() if pd.notna(row["ISIN"]) else ""
+        if issuer and isin:
+            norm = normalize_name(issuer)
+            # Prefer active ISINs, but keep any as fallback
+            status = str(row.get("Status", "")).strip().upper()
+            if norm not in issuer_to_isin or status == "ACTIVE":
+                issuer_to_isin[norm] = isin
+
+    # Build {isin: symbol} reverse lookup from EQUITY_L
+    isin_to_symbol = {}
+    sym_col = _find_column(equity_l_df.columns, "symbol")
+    isin_col = _find_column(equity_l_df.columns, "isin")
+    if sym_col and isin_col:
+        for _, row in equity_l_df.iterrows():
+            sym = str(row[sym_col]).strip() if pd.notna(row[sym_col]) else ""
+            isin_val = str(row[isin_col]).strip() if pd.notna(row[isin_col]) else ""
+            if sym and isin_val and sym != "nan" and isin_val != "nan":
+                isin_to_symbol[isin_val] = sym
+
+    # Resolve: unresolved name → NSDL issuer → ISIN → EQUITY_L symbol
+    n_resolved = 0
+    for norm_name in list(unresolved_names):
+        isin = issuer_to_isin.get(norm_name)
+        if not isin:
+            continue
+        sym = isin_to_symbol.get(isin)
+        if not sym:
+            continue
+        registry[norm_name] = sym
+        isin_map[sym] = isin
+        if sym not in symbol_to_name:
+            symbol_to_name[sym] = norm_name
+        n_resolved += 1
+
+    print(f"  ISIN bridge: resolved {n_resolved}/{len(unresolved_names)} names")
+    return n_resolved
 
 
 def resolve_events(events_df, registry):
@@ -664,7 +784,7 @@ def build_membership_matrix(events_df, snapshots, trading_days):
 # ── Validation ───────────────────────────────────────────────────────────────
 
 
-def validate(result, snap_by_td, last_event_date):
+def validate(result, snap_by_td, last_event_date, isin_map=None, n_bridge_resolved=0):
     """Validate the membership matrix and report quality metrics."""
     print("\n  Validation:")
 
@@ -728,12 +848,27 @@ def validate(result, snap_by_td, last_event_date):
     else:
         print("    No embedded newlines in column names")
 
+    # ISIN coverage
+    if isin_map is not None:
+        resolved_syms = [c for c in result.columns if not c.startswith("_NAME:")]
+        n_with_isin = sum(1 for s in resolved_syms if s in isin_map)
+        pct = 100 * n_with_isin / len(resolved_syms) if resolved_syms else 0
+        print(f"    ISIN coverage: {n_with_isin}/{len(resolved_syms)} symbols ({pct:.1f}%)")
+        print(f"    Yahoo tickers: {len(resolved_syms)}/{len(resolved_syms)} (all resolved symbols)")
+        if n_bridge_resolved:
+            print(f"    ISIN bridge resolved: {n_bridge_resolved} names")
+
 
 # ── Output ───────────────────────────────────────────────────────────────────
 
 
-def save_output(result, isin_map, symbol_to_name):
-    """Save the membership matrix and symbol map."""
+def save_output(result, isin_map, symbol_to_name, equity_l_symbols, delisted_symbols):
+    """Save the membership matrix and symbol map.
+
+    Output schema for nse500_symbol_map.csv:
+        isin, nse_symbol, yahoo_ticker, company_name, status
+    where status is: active (in EQUITY_L), delisted (in delisted sources), historical (neither).
+    """
     print(f"\n  Saving {OUTPUT_CSV} ...")
     result.to_csv(OUTPUT_CSV)
 
@@ -741,11 +876,19 @@ def save_output(result, isin_map, symbol_to_name):
     resolved_symbols = [c for c in result.columns if not c.startswith("_NAME:")]
     map_rows = []
     for sym in sorted(resolved_symbols):
+        if sym in equity_l_symbols:
+            status = "active"
+        elif sym in delisted_symbols:
+            status = "delisted"
+        else:
+            status = "historical"
         map_rows.append(
             {
-                "symbol": sym,
-                "company_name": symbol_to_name.get(sym, ""),
                 "isin": isin_map.get(sym, ""),
+                "nse_symbol": sym,
+                "yahoo_ticker": f"{sym}.NS",
+                "company_name": symbol_to_name.get(sym, ""),
+                "status": status,
             }
         )
     map_df = pd.DataFrame(map_rows)
@@ -767,28 +910,44 @@ def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     # 1. Download all sources
-    print("\n[1/7] Event log (IndexInclExcl.xls)")
+    print("\n[1/8] Event log (IndexInclExcl.xls)")
     download_events_file()
     raw_events = parse_events()
 
-    print("\n[2/7] Reference data (EQUITY_L, delisted)")
+    print("\n[2/8] Reference data (EQUITY_L, delisted)")
     equity_l_df = download_equity_l()
     delisted_df = download_delisted()
+    delisted_xlsx_df = download_delisted_xlsx()
 
-    print("\n[3/7] Monthly snapshots (niftyindices.com)")
+    print("\n[3/8] NSDL ISIN master")
+    isin_master_df = download_isin_master()
+
+    print("\n[4/8] Monthly snapshots (niftyindices.com)")
     raw_snapshots = download_snapshots()
 
-    print("\n[4/7] Current Nifty 500 list")
-    current_symbols, current_map = download_current_snapshot()
+    print("\n[5/8] Current Nifty 500 list")
+    current_symbols, current_map, current_isin_map = download_current_snapshot()
 
     # 2. Build symbol registry
-    print("\n[5/7] Building symbol registry")
-    registry, isin_map, symbol_to_name = build_symbol_registry(
-        equity_l_df, delisted_df, raw_snapshots, current_map
+    print("\n[6/8] Building symbol registry")
+    registry, isin_map, symbol_to_name, delisted_symbols = build_symbol_registry(
+        equity_l_df, delisted_df, raw_snapshots, current_map, delisted_xlsx_df
+    )
+
+    # Merge ISINs from current N500 list (supplements EQUITY_L coverage)
+    for sym, isin in current_isin_map.items():
+        if sym not in isin_map and isin:
+            isin_map[sym] = isin
+
+    # ISIN bridge: resolve unresolved names via NSDL ISIN → EQUITY_L cross-reference
+    event_names = set(raw_events["security"].apply(normalize_name).unique())
+    unresolved_for_bridge = event_names - set(registry.keys())
+    n_bridge = isin_bridge_resolve(
+        unresolved_for_bridge, registry, isin_master_df, equity_l_df, isin_map, symbol_to_name
     )
 
     # 3. Resolve event log names -> symbols
-    print("\n[6/7] Resolving events to symbols")
+    print("\n[7/8] Resolving events to symbols")
     events_df, unresolved_names = resolve_events(raw_events, registry)
 
     # Log unresolved names for manual override file
@@ -818,7 +977,7 @@ def main():
     print(f"  {len(trading_days)} trading days")
 
     # 6. Reconstruct daily membership
-    print("\n[7/7] Reconstruction")
+    print("\n[8/8] Reconstruction")
     result = build_membership_matrix(events_df, resolved_snapshots, trading_days)
 
     # Index snapshots by actual trading day for validation
@@ -827,11 +986,20 @@ def main():
         td_date = _roll_to_trading_day(snap_date, trading_days)
         snap_by_td[td_date] = syms
 
+    # Build equity_l symbol set for status classification
+    sym_col = _find_column(equity_l_df.columns, "symbol")
+    equity_l_symbols = set(
+        equity_l_df[sym_col].dropna().astype(str).str.strip()
+    ) if sym_col else set()
+
     # 7. Validate
-    validate(result, snap_by_td, last_event_date=last_event)
+    validate(
+        result, snap_by_td, last_event_date=last_event,
+        isin_map=isin_map, n_bridge_resolved=n_bridge,
+    )
 
     # 8. Save
-    save_output(result, isin_map, symbol_to_name)
+    save_output(result, isin_map, symbol_to_name, equity_l_symbols, delisted_symbols)
 
     print("\n" + "=" * 60)
     print(f"  Output: {OUTPUT_CSV}")
