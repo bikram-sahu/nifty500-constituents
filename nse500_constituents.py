@@ -16,6 +16,14 @@ Resolution strategy:
     master as a bridge to resolve corporate renames (old name → ISIN → new
     symbol in EQUITY_L). Daily membership tracks symbols, not names.
 
+Symbol-time assumption:
+    The output uses CURRENT NSE symbols retroactively for the entire history.
+    A company that traded as SYMBOL_A before a rename will appear as SYMBOL_B
+    (its current symbol) for all dates including pre-rename. This matches the
+    convention used by Yahoo Finance and most Indian price databases. If your
+    price data uses point-in-time symbols, you will need the ISIN column from
+    the symbol map to join correctly across rename boundaries.
+
 Output:
     nse500_daily_constituents.csv — dates as rows, NSE symbols as columns, 1/0
     nse500_symbol_map.csv — isin, nse_symbol, yahoo_ticker, company_name, status
@@ -23,8 +31,10 @@ Output:
 Usage:
     pip install -r requirements.txt
     python nse500_constituents.py
+    python nse500_constituents.py --force-refresh   # re-download all reference data
 """
 
+import argparse
 import calendar
 import io
 import os
@@ -40,6 +50,8 @@ import requests
 from tqdm import tqdm
 
 warnings.filterwarnings("ignore")
+
+MIN_SNAPSHOT_SIZE = 450  # reject snapshots with fewer members (likely parse failure)
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
@@ -89,7 +101,7 @@ def normalize_name(name: str) -> str:
     Steps:
         1. Collapse whitespace/newlines, lowercase, strip periods
         2. Strip event-log annotation suffixes (-sus, -delisted, -merged, etc.)
-        3. Normalize "limited" -> "ltd", "company" -> "co"
+        3. Normalize common abbreviations: limited->ltd, company->co, etc.
     Used only as a lookup key, not for display.
     """
     s = re.sub(r"\s+", " ", name).strip().lower()
@@ -103,18 +115,26 @@ def normalize_name(name: str) -> str:
     s = re.sub(r"\s*\((?:old|erstwhile)\)\s*$", "", s)
     s = re.sub(r"\blimited\b", "ltd", s)
     s = re.sub(r"\bcompany\b", "co", s)
+    s = re.sub(r"\bindustries\b", "inds", s)
+    s = re.sub(r"\bcorporation\b", "corp", s)
+    s = re.sub(r"\binternational\b", "intl", s)
+    s = re.sub(r"\bprivate\b", "pvt", s)
+    s = re.sub(r"\s*\(india\)\s*", " ", s)
+    s = re.sub(r"\band\b", "&", s)
+    s = re.sub(r"\s+", " ", s).strip()
     return s
 
 
 # ── Download helpers ─────────────────────────────────────────────────────────
 
 
-def _download_file(url, filepath, description):
-    """Download a file if not already cached."""
-    if os.path.exists(filepath):
+def _download_file(url, filepath, description, force=False):
+    """Download a file if not already cached (or if force=True)."""
+    if os.path.exists(filepath) and not force:
         print(f"  [cached] {filepath}")
         return
-    print(f"  Downloading {description} ...")
+    label = "Re-downloading" if force else "Downloading"
+    print(f"  {label} {description} ...")
     resp = requests.get(url, headers=HTTP_HEADERS, timeout=60)
     resp.raise_for_status()
     with open(filepath, "wb") as f:
@@ -134,36 +154,36 @@ def _find_column(columns, *keywords):
 # ── Source downloads ─────────────────────────────────────────────────────────
 
 
-def download_events_file():
+def download_events_file(force=False):
     """Download IndexInclExcl.xls from NSE archives (if not already cached)."""
-    _download_file(INCL_EXCL_URL, INCL_EXCL_FILE, "IndexInclExcl.xls")
+    _download_file(INCL_EXCL_URL, INCL_EXCL_FILE, "IndexInclExcl.xls", force=force)
 
 
-def download_equity_l():
+def download_equity_l(force=False):
     """Download and parse EQUITY_L.csv (all listed equities).
 
     Returns DataFrame with columns stripped of whitespace.
     """
-    _download_file(EQUITY_L_URL, EQUITY_L_FILE, "EQUITY_L.csv")
+    _download_file(EQUITY_L_URL, EQUITY_L_FILE, "EQUITY_L.csv", force=force)
     df = pd.read_csv(EQUITY_L_FILE)
     df.columns = df.columns.str.strip()
     print(f"  EQUITY_L: {len(df)} rows")
     return df
 
 
-def download_delisted():
+def download_delisted(force=False):
     """Download and parse delisted.csv (delisted equities).
 
     Returns DataFrame with columns stripped of whitespace.
     """
-    _download_file(DELISTED_URL, DELISTED_FILE, "delisted.csv")
+    _download_file(DELISTED_URL, DELISTED_FILE, "delisted.csv", force=force)
     df = pd.read_csv(DELISTED_FILE, encoding="latin-1")
     df.columns = df.columns.str.strip()
     print(f"  Delisted: {len(df)} rows")
     return df
 
 
-def download_current_snapshot():
+def download_current_snapshot(force=False):
     """Download current Nifty 500 constituent list.
 
     Returns:
@@ -172,7 +192,7 @@ def download_current_snapshot():
         - name_to_symbol: {normalized_name: symbol} for registry
         - symbol_to_isin: {symbol: isin} from ISIN Code column
     """
-    _download_file(CURRENT_N500_URL, CURRENT_N500_FILE, "ind_nifty500list.csv")
+    _download_file(CURRENT_N500_URL, CURRENT_N500_FILE, "ind_nifty500list.csv", force=force)
     df = pd.read_csv(CURRENT_N500_FILE)
     df.columns = df.columns.str.strip()
 
@@ -198,13 +218,13 @@ def download_current_snapshot():
     return symbols, name_to_symbol, symbol_to_isin
 
 
-def download_delisted_xlsx():
+def download_delisted_xlsx(force=False):
     """Download delisted.xlsx from NSE archives (more entries than delisted.csv).
 
     Returns DataFrame or None if download/parse fails.
     """
     try:
-        _download_file(DELISTED_XLSX_URL, DELISTED_XLSX_FILE, "delisted.xlsx")
+        _download_file(DELISTED_XLSX_URL, DELISTED_XLSX_FILE, "delisted.xlsx", force=force)
         df = pd.read_excel(DELISTED_XLSX_FILE, engine="openpyxl")
         df.columns = df.columns.str.strip()
         print(f"  Delisted XLSX: {len(df)} rows")
@@ -214,7 +234,7 @@ def download_delisted_xlsx():
         return None
 
 
-def download_isin_master():
+def download_isin_master(force=False):
     """Download NSDL ISIN master from captn3m0/india-isin-data.
 
     Filters to equity shares only (Type == "EQUITY SHARES").
@@ -222,7 +242,7 @@ def download_isin_master():
     Returns:
         DataFrame with columns: ISIN, Description, Issuer, Type, Status
     """
-    _download_file(ISIN_MASTER_URL, ISIN_MASTER_FILE, "NSDL ISIN master (~10MB)")
+    _download_file(ISIN_MASTER_URL, ISIN_MASTER_FILE, "NSDL ISIN master (~10MB)", force=force)
     df = pd.read_csv(ISIN_MASTER_FILE)
     df.columns = df.columns.str.strip()
     total = len(df)
@@ -284,21 +304,57 @@ def parse_events():
 # ── Snapshot parsing ─────────────────────────────────────────────────────────
 
 
+_PDF_GARBAGE_WORDS = frozenset({
+    "pdf", "page", "total", "nifty", "index", "date", "symbol", "security",
+    "industry", "close", "price", "weightage", "mcap", "sr", "no", "name",
+    "market", "capitalisation", "cap", "source", "disclaimer", "note",
+})
+
+
 def _parse_pdf_snapshot(pdf_bytes):
-    """Extract symbols and name->symbol mapping from a Nifty 500 weightage PDF.
+    """Extract symbols, name->symbol mapping, and effective date from a PDF.
 
     PDF table layout (repeats per page):
         Symbol | Security Name | Industry | Close Price | Mcap | Weightage
 
     Returns:
-        (symbols, name_to_symbol) where:
+        (symbols, name_to_symbol, effective_date) where:
         - symbols: set of NSE symbols from the Symbol column
         - name_to_symbol: {normalized_name: symbol} for registry building
+        - effective_date: Timestamp extracted from PDF text, or None
     """
     symbols = set()
     name_to_symbol = {}
+    effective_date = None
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        # Extract effective date from first page text
+        if pdf.pages:
+            first_text = pdf.pages[0].extract_text() or ""
+            # Match patterns like "January 31, 2020" or "31 January 2020"
+            # or "December 31, 2018" etc.
+            m = re.search(
+                r"(\b(?:January|February|March|April|May|June|July|August|"
+                r"September|October|November|December)\s+\d{1,2},?\s+\d{4}\b)",
+                first_text,
+            )
+            if m:
+                try:
+                    effective_date = pd.to_datetime(m.group(1).replace(",", ""))
+                except Exception:
+                    pass
+            if effective_date is None:
+                m = re.search(
+                    r"(\b\d{1,2}\s+(?:January|February|March|April|May|June|July|"
+                    r"August|September|October|November|December)\s+\d{4}\b)",
+                    first_text,
+                )
+                if m:
+                    try:
+                        effective_date = pd.to_datetime(m.group(1))
+                    except Exception:
+                        pass
+
         for page in pdf.pages:
             for table in page.extract_tables():
                 if not table:
@@ -332,11 +388,13 @@ def _parse_pdf_snapshot(pdf_bytes):
 
                     if sym_val:
                         sym = str(sym_val).strip()
-                        # Filter out header repeats and numeric values
+                        # Filter out header repeats, numeric values, and PDF garbage
                         if (
                             sym
                             and sym.lower() != "symbol"
+                            and sym.lower() not in _PDF_GARBAGE_WORDS
                             and not sym.replace(".", "").replace(",", "").isdigit()
+                            and len(sym) <= 20
                         ):
                             symbols.add(sym)
                             if name_val:
@@ -344,14 +402,14 @@ def _parse_pdf_snapshot(pdf_bytes):
                                 if name and name.lower() != "security name":
                                     name_to_symbol[normalize_name(name)] = sym
 
-    return symbols, name_to_symbol
+    return symbols, name_to_symbol, effective_date
 
 
 def _parse_tabular_snapshot(file_bytes, filename):
-    """Extract symbols and name->symbol mapping from CSV/Excel snapshot.
+    """Extract symbols, name->symbol mapping, and effective date from CSV/Excel.
 
     Returns:
-        (symbols, name_to_symbol)
+        (symbols, name_to_symbol, effective_date)
     """
     if filename.lower().endswith(".csv"):
         df = pd.read_csv(io.BytesIO(file_bytes))
@@ -360,6 +418,17 @@ def _parse_tabular_snapshot(file_bytes, filename):
 
     symbols = set()
     name_to_symbol = {}
+    effective_date = None
+
+    # Extract effective date from a Date column if present
+    date_col = _find_column(df.columns, "date")
+    if date_col is not None:
+        dates = df[date_col].dropna()
+        if len(dates) > 0:
+            try:
+                effective_date = pd.to_datetime(dates.iloc[0], dayfirst=True)
+            except Exception:
+                pass
 
     sym_col = _find_column(df.columns, "symbol")
     name_col = _find_column(df.columns, "security", "name")
@@ -382,7 +451,7 @@ def _parse_tabular_snapshot(file_bytes, filename):
         names -= {"", "nan"}
         symbols = names
 
-    return symbols, name_to_symbol
+    return symbols, name_to_symbol, effective_date
 
 
 def _month_keys(start=(2013, 4), end=(2022, 3)):
@@ -397,16 +466,30 @@ def _month_keys(start=(2013, 4), end=(2022, 3)):
     return keys
 
 
+def _last_day_of_month(year, month):
+    """Return a Timestamp for the last calendar day of the given month."""
+    _, last_day = calendar.monthrange(year, month)
+    return pd.Timestamp(year, month, last_day)
+
+
 def download_snapshots():
     """Download monthly weightage ZIPs and extract Nifty 500 constituents.
 
+    Snapshot date logic:
+        Each ZIP contains data as of the LAST TRADING DAY of the labeled month.
+        "Apr2013" → data as of ~April 30, 2013, not April 1.
+        If the file contains an explicit date, we use that. Otherwise we
+        default to the last calendar day of the labeled month (which gets
+        rolled to the nearest trading day during reconstruction).
+
     Returns:
-        dict mapping Timestamp (1st of month) -> (symbols, name_to_symbol)
+        dict mapping Timestamp (effective date) -> (symbols, name_to_symbol)
     """
     snapshots = {}
     month_keys = _month_keys()
     print(f"  Downloading {len(month_keys)} monthly weightage ZIPs ...")
 
+    skipped_small = 0
     for mk in tqdm(month_keys, desc="  Downloading"):
         url = WEIGHTAGE_URL_TEMPLATE.format(month_year=mk)
         try:
@@ -434,22 +517,36 @@ def download_snapshots():
                 file_bytes = zf.read(target)
 
                 if target.lower().endswith(".pdf"):
-                    result = _parse_pdf_snapshot(file_bytes)
+                    syms, name_map, eff_date = _parse_pdf_snapshot(file_bytes)
                 else:
-                    result = _parse_tabular_snapshot(file_bytes, target)
+                    syms, name_map, eff_date = _parse_tabular_snapshot(file_bytes, target)
 
-                syms, name_map = result
+                if len(syms) < MIN_SNAPSHOT_SIZE:
+                    tqdm.write(
+                        f"  [SKIP] {mk}: only {len(syms)} members "
+                        f"(< {MIN_SNAPSHOT_SIZE}), likely parse failure"
+                    )
+                    skipped_small += 1
+                    continue
+
                 if syms:
                     month_num = list(calendar.month_abbr).index(mk[:3])
                     year_num = int(mk[3:])
-                    snap_date = pd.Timestamp(year_num, month_num, 1)
+                    # Use extracted date if available, else last day of month
+                    if eff_date is None:
+                        snap_date = _last_day_of_month(year_num, month_num)
+                    else:
+                        snap_date = eff_date
                     snapshots[snap_date] = (syms, name_map)
+                    tqdm.write(f"  {mk}: {len(syms)} members, date={snap_date.date()}")
 
         except Exception as e:
             tqdm.write(f"  [warn] {mk}: {e}")
             continue
 
     print(f"  Parsed {len(snapshots)} / {len(month_keys)} snapshots")
+    if skipped_small:
+        print(f"  Skipped {skipped_small} snapshots with < {MIN_SNAPSHOT_SIZE} members")
     return snapshots
 
 
@@ -662,7 +759,14 @@ def resolve_snapshot_symbols(raw_snapshots, registry):
                 norm = normalize_name(s)
                 if norm in registry:
                     syms.add(registry[norm])
-                elif s.isupper() and " " not in s and len(s) <= 20:
+                elif (
+                    s.isupper()
+                    and " " not in s
+                    and len(s) <= 20
+                    and len(s) >= 2
+                    and s.lower() not in _PDF_GARBAGE_WORDS
+                    and not s.replace(".", "").replace(",", "").isdigit()
+                ):
                     # Looks like a valid symbol not in our reference set
                     syms.add(s)
                 else:
@@ -702,8 +806,11 @@ def build_membership_matrix(events_df, snapshots, trading_days):
            bootstrap the initial constituent set.
         2. Walk forward through every NSE trading day.
         3. On each day:
-           a. If a snapshot exists, RESET to it (ground truth anchor).
-           b. Apply any add/remove events for this date.
+           a. Apply any add/remove events for this date.
+           b. If a snapshot exists, REPLACE the current set (ground truth anchor).
+              Snapshots are applied AFTER events because snapshot data represents
+              the state at month-end (the observation point), so any events on or
+              before that date are already reflected in the snapshot.
         4. Record the constituent set for each day.
 
     Args:
@@ -745,15 +852,30 @@ def build_membership_matrix(events_df, snapshots, trading_days):
     # Forward pass
     current = set()
     daily = {}
+    bootstrap_validated = False
     for day in tqdm(td, desc="  Replaying"):
-        if day in snap_by_td:
-            current = snap_by_td[day].copy()
-
+        # Apply events first (snapshot supersedes if present on same day)
         for sym, action in events_by_date.get(day, []):
             if action == "add":
                 current.add(sym)
             else:
                 current.discard(sym)
+
+        # Snapshot anchors AFTER events: the snapshot is observed at month-end
+        # and already incorporates any reconstitution events up to that date.
+        if day in snap_by_td:
+            current = snap_by_td[day].copy()
+
+        # Validate bootstrap: on the first day, events should seed ~500 members
+        if not bootstrap_validated and len(current) > 0:
+            bootstrap_validated = True
+            if len(current) < 450:
+                print(
+                    f"  WARNING: Day 1 ({day.date()}) has only {len(current)} members "
+                    f"(expected ~500). Event log may be missing inception-day additions."
+                )
+            else:
+                print(f"  Bootstrap: {len(current)} members on {day.date()}")
 
         daily[day] = current.copy()
 
@@ -902,8 +1024,19 @@ def save_output(result, isin_map, symbol_to_name, equity_l_symbols, delisted_sym
 
 
 def main():
+    parser = argparse.ArgumentParser(description="NSE 500 Daily Constituents Builder")
+    parser.add_argument(
+        "--force-refresh",
+        action="store_true",
+        help="Re-download all reference data (ignore cache)",
+    )
+    args = parser.parse_args()
+    force = args.force_refresh
+
     print("=" * 60)
     print("  NSE 500 Daily Constituents Builder")
+    if force:
+        print("  (--force-refresh: re-downloading all reference data)")
     print("=" * 60)
 
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -911,22 +1044,22 @@ def main():
 
     # 1. Download all sources
     print("\n[1/8] Event log (IndexInclExcl.xls)")
-    download_events_file()
+    download_events_file(force=force)
     raw_events = parse_events()
 
     print("\n[2/8] Reference data (EQUITY_L, delisted)")
-    equity_l_df = download_equity_l()
-    delisted_df = download_delisted()
-    delisted_xlsx_df = download_delisted_xlsx()
+    equity_l_df = download_equity_l(force=force)
+    delisted_df = download_delisted(force=force)
+    delisted_xlsx_df = download_delisted_xlsx(force=force)
 
     print("\n[3/8] NSDL ISIN master")
-    isin_master_df = download_isin_master()
+    isin_master_df = download_isin_master(force=force)
 
     print("\n[4/8] Monthly snapshots (niftyindices.com)")
     raw_snapshots = download_snapshots()
 
     print("\n[5/8] Current Nifty 500 list")
-    current_symbols, current_map, current_isin_map = download_current_snapshot()
+    current_symbols, current_map, current_isin_map = download_current_snapshot(force=force)
 
     # 2. Build symbol registry
     print("\n[6/8] Building symbol registry")

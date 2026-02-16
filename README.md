@@ -63,7 +63,7 @@ Company names from the event log are resolved to NSE symbols via a layered regis
 
 After building the registry, an **ISIN bridge** pass resolves remaining unmatched names by matching against the NSDL ISIN master's Issuer field, then looking up the ISIN in EQUITY_L to find the current symbol.
 
-Name normalization: collapse whitespace/newlines, lowercase, strip periods, "limited" -> "ltd", "company" -> "co". No fuzzy matching — aggressive normalization handles known patterns without false-positive risk.
+Name normalization: collapse whitespace/newlines, lowercase, strip periods, plus common abbreviations ("limited" → "ltd", "company" → "co", "industries" → "inds", "corporation" → "corp", "international" → "intl", "private" → "pvt", "and" → "&"). No fuzzy matching — aggressive normalization handles known patterns without false-positive risk.
 
 Unresolvable names (typically pre-2013 companies that left the index and changed names) are prefixed `_NAME:` in the output and logged for manual override.
 
@@ -74,11 +74,13 @@ A single forward pass over all **NSE trading days** (via `pandas_market_calendar
 ```
 1. BOOTSTRAP
    On inception day, the event log contains ~500 simultaneous "add" events.
-   These seed the initial constituent set.
+   These seed the initial constituent set. Validated: warns if < 450 members.
 
 2. FORWARD PASS (for each NSE trading day t)
-   a. ANCHOR — If a snapshot exists for date t, REPLACE the current set.
-   b. APPLY EVENTS — Apply add/remove events dated t on top.
+   a. APPLY EVENTS — Apply add/remove events dated t.
+   b. ANCHOR — If a snapshot exists for date t, REPLACE the current set.
+      Snapshots are applied AFTER events because they represent observed
+      state at month-end, already incorporating any reconstitution events.
    c. RECORD — Store a copy of the constituent set for date t.
 
 3. MATERIALIZE
@@ -86,6 +88,14 @@ A single forward pass over all **NSE trading days** (via `pandas_market_calendar
 ```
 
 Event and snapshot dates that fall on non-trading days are rolled forward to the next NSE trading day.
+
+**Snapshot dating:** Each monthly ZIP contains data as of the **last trading day** of the labeled month (verified empirically). The effective date is extracted from the file content when possible; otherwise defaults to the last calendar day of the month.
+
+## Symbol-Time Assumption
+
+The output uses **current NSE symbols retroactively** for the entire history. A company that traded as `SYMBOL_A` before a corporate rename will appear as `SYMBOL_B` (its current symbol) for all dates, including pre-rename. This matches the convention used by Yahoo Finance and most Indian price databases that apply ISINs as the stable identifier.
+
+If your price data uses **point-in-time symbols** (i.e., the symbol changes at the rename date), use the `isin` column from `nse500_symbol_map.csv` to join across rename boundaries.
 
 ## Output
 
@@ -120,8 +130,9 @@ Symbol-to-metadata mapping for downstream joining:
 
 - **~200+ unresolvable names** from pre-2013 companies that left the index and were renamed/merged/delisted before any reference data. These appear as `_NAME:` columns. Populate `data/raw/name_to_symbol.csv` to resolve them.
 - **Name collisions between sources** may cause count > 500 in the pre-2013 event-log-only era.
-- **PDF parsing is heuristic** — `pdfplumber.extract_tables()` may miss rows at page boundaries.
+- **PDF parsing is heuristic** — `pdfplumber.extract_tables()` may miss rows at page boundaries. Snapshots with < 450 members are rejected as likely parse failures.
 - **Mar 2022 – present gap** — no monthly snapshots or events available. Membership carries forward from last known state.
+- **Symbol-time assumption** — all symbols are resolved to their current (or most recent) NSE ticker. See [Symbol-Time Assumption](#symbol-time-assumption) above.
 
 ## Project Structure
 
@@ -143,6 +154,7 @@ constituents/
 ```bash
 pip install -r requirements.txt
 python nse500_constituents.py
+python nse500_constituents.py --force-refresh   # re-download all reference data
 ```
 
 Dependencies: `pandas`, `numpy`, `pandas_market_calendars`, `pdfplumber`, `requests`, `tqdm`, `openpyxl`, `xlrd`.
