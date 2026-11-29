@@ -137,10 +137,11 @@ Symbol-to-metadata mapping for downstream joining:
 ## Project Structure
 
 ```
-constituents/
+nifty500-constituents/
 ├── nse500_constituents.py    # Single-file entry point
 ├── requirements.txt
 ├── README.md
+├── LICENSE
 └── data/
     ├── raw/                  # Cached downloads + manual overrides
     │   └── name_to_symbol.csv  # Optional manual name→symbol overrides
@@ -160,3 +161,7 @@ python nse500_constituents.py --force-refresh   # re-download all reference data
 Dependencies: `pandas`, `numpy`, `pandas_market_calendars`, `pdfplumber`, `requests`, `tqdm`, `openpyxl`, `xlrd`.
 
 The script caches all reference files in `data/raw/` on first run. Monthly ZIPs are fetched on every run (streamed, not cached). A full run takes ~3-5 minutes, dominated by the 108 ZIP downloads.
+
+## License
+
+MIT. The script downloads data from NSE, NiftyIndices and NSDL at run time; no exchange data is redistributed in this repository. Use of the downloaded data is subject to those providers' terms.
